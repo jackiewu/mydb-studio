@@ -23,7 +23,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
 
-pub use command::{Reply, check_command, command_lines, mask_text, masked_line, split_args};
+pub use command::{
+    Reply, check_command, command_lines, is_read_command, mask_text, masked_line, split_args,
+};
 
 use crate::error::{CoreError, Result};
 use crate::profile::{ConnectionKind, ConnectionProfile, SslMode};

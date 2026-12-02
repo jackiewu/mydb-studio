@@ -150,10 +150,9 @@ impl ConnectionProfile {
         }
     }
 
-    /// Whether AI tools may see and use this connection through MCP. The
-    /// MCP server only speaks SQL, so Redis connections are left out.
+    /// Whether AI tools may see and use this connection through MCP.
     pub fn mcp_allowed(&self) -> bool {
-        self.kind.is_sql() && self.mcp != McpAccess::Off
+        self.mcp != McpAccess::Off
     }
 
     /// `user@host:port`, as shown in records.
@@ -296,14 +295,16 @@ mod tests {
     }
 
     #[test]
-    fn redis_profiles_round_trip_and_stay_out_of_mcp() {
+    fn redis_profiles_round_trip() {
         let mut p = ConnectionProfile::new_redis("cache", "10.0.0.5");
         p.redis_db = 3;
         let json = serde_json::to_string(&p).unwrap();
         assert!(json.contains(r#""kind":"redis""#) && json.contains(r#""redis_db":3"#));
         assert_eq!(serde_json::from_str::<ConnectionProfile>(&json).unwrap(), p);
         assert_eq!(p.port, 6379);
-        assert!(!p.mcp_allowed());
+        // Read-only for AI tools by default, like SQL connections.
+        assert!(p.mcp_allowed());
+        assert_eq!(p.mcp, McpAccess::ReadOnly);
         assert_eq!(p.server_label(), "10.0.0.5:6379");
         // db 0 is the default and not written out.
         let plain = ConnectionProfile::new("x", "h", "u");

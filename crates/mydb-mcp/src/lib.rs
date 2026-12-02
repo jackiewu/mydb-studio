@@ -7,15 +7,26 @@
 //! [`advisor::is_plain_read`] accepts, and run them inside a read-only
 //! transaction as a second guard. Every query is saved to the app's
 //! execution records with a note, so the user can see what an AI tool ran.
+//!
+//! Redis connections get their own tools (`redis_*`). Read-only ones only
+//! take the commands [`redis::is_read_command`] allows. On any connection,
+//! commands the app would ask the user to confirm ([`redis::check_command`]:
+//! `FLUSHALL`, `KEYS`, scripts …) are refused; the user can run those in
+//! the app. Commands that don't return within [`REDIS_TIMEOUT`] are stopped.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mydb_core::export::json_value;
 use mydb_core::records::{ExecutionRecord, RecordContext};
+use mydb_core::redis::{self, KeyName, Reply};
 use mydb_core::session::StatementResult;
-use mydb_core::{ConnectionProfile, CoreError, McpAccess, SqlSession, Store, advisor};
+use mydb_core::{
+    ConnectionKind, ConnectionProfile, CoreError, McpAccess, RedisSession, SqlSession, Store,
+    advisor,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -29,18 +40,27 @@ const DEFAULT_ROWS: usize = 100;
 const MAX_ROWS: usize = 1000;
 /// Longer cells are cut, so one big column cannot flood the AI's context.
 const MAX_CELL_CHARS: usize = 2000;
+/// A Redis string value is cut after this many characters.
+const MAX_VALUE_CHARS: usize = 20_000;
+/// A Redis command that hasn't replied by then is stopped (`BLPOP` …).
+pub const REDIS_TIMEOUT: Duration = Duration::from_secs(30);
 
-const INSTRUCTIONS: &str = "Tools for the MySQL/MariaDB and PostgreSQL connections saved in MyDB Studio. \
+const INSTRUCTIONS: &str = "Tools for the MySQL/MariaDB, PostgreSQL and Redis connections saved in MyDB Studio. \
 Each connection lists its kind; on PostgreSQL connections \"database\" means a schema of the connected database. \
 Start with list_connections; pass a connection's name or id to the other tools. \
-Connections marked read_only accept only SELECT, SHOW, DESCRIBE and EXPLAIN. \
+SQL connections use list_databases, list_tables, describe_table, run_query and explain_query; \
+Redis connections use redis_list_databases, redis_scan_keys, redis_get_key and redis_command. \
+SQL connections marked read_only accept only SELECT, SHOW, DESCRIBE and EXPLAIN; Redis ones only read commands. \
 Results are capped (max_rows, default 100); add LIMIT or aggregate instead of fetching whole tables. \
-Every query is saved in MyDB Studio's execution records.";
+On Redis use redis_scan_keys instead of KEYS. \
+Every query and command is saved in MyDB Studio's execution records.";
 
 pub struct Server {
     store: Mutex<Store>,
     /// Open sessions by connection id, reused across calls.
     sessions: tokio::sync::Mutex<HashMap<String, SqlSession>>,
+    /// Open Redis sessions by connection id.
+    redis_sessions: tokio::sync::Mutex<HashMap<String, Arc<RedisSession>>>,
     /// The app data folder, to follow the app lock; see [`Server::locked`].
     lock_dir: Option<PathBuf>,
 }
@@ -62,6 +82,7 @@ impl Server {
         Self {
             store: Mutex::new(store),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            redis_sessions: tokio::sync::Mutex::new(HashMap::new()),
             lock_dir: None,
         }
     }
@@ -118,6 +139,11 @@ impl Server {
             };
             let _ = any.close().await;
         }
+        for (_, session) in self.redis_sessions.lock().await.drain() {
+            if let Ok(s) = Arc::try_unwrap(session) {
+                s.close().await;
+            }
+        }
         Ok(())
     }
 
@@ -158,6 +184,10 @@ impl Server {
             "describe_table" => self.describe_table(&args).await,
             "run_query" => self.run_query(&args).await,
             "explain_query" => self.explain_query(&args).await,
+            "redis_list_databases" => self.redis_list_databases(&args).await,
+            "redis_scan_keys" => self.redis_scan_keys(&args).await,
+            "redis_get_key" => self.redis_get_key(&args).await,
+            "redis_command" => self.redis_command(&args).await,
             _ => Err(ToolError(format!("unknown tool: {name}"))),
         };
         match result {
@@ -181,9 +211,17 @@ impl Server {
                 json!({
                     "id": p.id,
                     "name": p.name,
-                    "kind": if p.kind == mydb_core::ConnectionKind::Postgres { "postgresql" } else { "mysql" },
-                    "server": format!("{}@{}:{}", p.user, p.host, p.port),
-                    "default_database": p.database,
+                    "kind": match p.kind {
+                        ConnectionKind::Postgres => "postgresql",
+                        ConnectionKind::Redis => "redis",
+                        ConnectionKind::Mysql => "mysql",
+                    },
+                    "server": p.server_label(),
+                    "default_database": if p.kind == ConnectionKind::Redis {
+                        Some(format!("db{}", p.redis_db))
+                    } else {
+                        p.database.clone()
+                    },
                     "access": access_name(p.mcp),
                 })
             })
@@ -282,8 +320,147 @@ impl Server {
         }))
     }
 
-    /// The connection named by `args.connection` (name or id), opened.
-    async fn open(&self, args: &Value) -> Result<(ConnectionProfile, SqlSession), ToolError> {
+    async fn redis_list_databases(&self, args: &Value) -> ToolResult {
+        let (_, session) = self.open_redis(args).await?;
+        let dbs = session.databases().await?;
+        Ok(json!({ "databases": dbs, "current": format!("db{}", session.current_db()) }))
+    }
+
+    async fn redis_scan_keys(&self, args: &Value) -> ToolResult {
+        let (_, session) = self.open_redis(args).await?;
+        let db = redis_db_arg(args, &session)?;
+        let pattern = str_arg(args, "pattern").unwrap_or_default();
+        let cursor = str_arg(args, "cursor").unwrap_or_else(|| "0".into());
+        let page = session.scan(db, &cursor, &pattern).await?;
+        let done = page.cursor == "0";
+        Ok(json!({
+            "db": db,
+            "keys": page.keys,
+            "cursor": page.cursor,
+            "done": done,
+        }))
+    }
+
+    async fn redis_get_key(&self, args: &Value) -> ToolResult {
+        let (_, session) = self.open_redis(args).await?;
+        let db = redis_db_arg(args, &session)?;
+        let key = KeyName {
+            key: required(args, "key")?,
+            binary: args.get("binary").and_then(Value::as_bool).unwrap_or(false),
+        };
+        let info = session.key_info(db, &key).await?;
+        if info.kind == "none" {
+            return Err(ToolError(format!(
+                "key \"{}\" does not exist in db{db}",
+                key.key
+            )));
+        }
+        let from = str_arg(args, "from").unwrap_or_default();
+        let mut page = session.read_value(db, &key, &from).await?;
+        if let Some(text) = &page.text
+            && text.chars().count() > MAX_VALUE_CHARS
+        {
+            page.text = Some(text.chars().take(MAX_VALUE_CHARS).collect());
+            page.truncated = true;
+        }
+        for row in &mut page.rows {
+            for cell in row.iter_mut() {
+                *cell = clip_cell(cell);
+            }
+        }
+        Ok(json!({ "db": db, "key": key, "info": info, "value": page }))
+    }
+
+    async fn redis_command(&self, args: &Value) -> ToolResult {
+        let (profile, session) = self.open_redis(args).await?;
+        let text = required(args, "command")?;
+        let read_only = profile.mcp == McpAccess::ReadOnly;
+        check_redis_commands(read_only, &text)?;
+        if args.get("db").is_some_and(|v| !v.is_null()) {
+            let db = redis_db_arg(args, &session)?;
+            if db != session.current_db() {
+                let outcome = session.execute(&format!("SELECT {db}")).await;
+                if let Some(e) = outcome.error {
+                    return Err(e.into());
+                }
+            }
+        }
+        let outcome = {
+            let run = session.execute(&text);
+            tokio::pin!(run);
+            tokio::select! {
+                o = &mut run => o,
+                _ = tokio::time::sleep(REDIS_TIMEOUT) => {
+                    session.cancel();
+                    run.await
+                }
+            }
+        };
+        let rec = session.record(&text, &outcome);
+        self.save_record(rec);
+
+        let results: Vec<Value> = outcome
+            .results
+            .iter()
+            .map(|r| {
+                json!({
+                    "command": r.command,
+                    "reply": reply_json(&r.reply),
+                    "duration_ms": (r.duration_ms * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
+        let mut out = json!({ "results": results, "db": format!("db{}", outcome.db) });
+        if let Some(e) = &outcome.error {
+            out["error"] = json!(match e {
+                CoreError::Cancelled => format!(
+                    "stopped after {} s without a reply; blocking commands are not supported",
+                    REDIS_TIMEOUT.as_secs()
+                ),
+                other => other.to_string(),
+            });
+            if let Some(c) = &outcome.failed_command {
+                out["failed_command"] = json!(c);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The Redis connection named by `args.connection`, opened.
+    async fn open_redis(
+        &self,
+        args: &Value,
+    ) -> Result<(ConnectionProfile, Arc<RedisSession>), ToolError> {
+        let profile = self.profile(args)?;
+        if profile.kind != ConnectionKind::Redis {
+            return Err(ToolError(format!(
+                "\"{}\" is not a Redis connection; use run_query and the other SQL tools",
+                profile.name
+            )));
+        }
+        let mut sessions = self.redis_sessions.lock().await;
+        let session = match sessions.get(&profile.id) {
+            Some(s) => s.clone(),
+            None => {
+                let s = Arc::new(RedisSession::connect(&profile).await?);
+                // Trust on first use, as for SQL connections.
+                let pinned = s.profile();
+                if let (Some(ssh), Some(was)) = (&pinned.ssh, &profile.ssh)
+                    && was.known_host_fingerprint.is_none()
+                    && ssh.known_host_fingerprint.is_some()
+                {
+                    self.store.lock().unwrap().save_connection(pinned)?;
+                }
+                sessions.insert(profile.id.clone(), s.clone());
+                s
+            }
+        };
+        Ok((profile, session))
+    }
+
+    /// The connection named by `args.connection` (name or id), if AI tools
+    /// may use it, with its passwords.
+    fn profile(&self, args: &Value) -> Result<ConnectionProfile, ToolError> {
         let wanted = required(args, "connection")?;
         let profile = {
             let store = self.store.lock().unwrap();
@@ -303,6 +480,18 @@ impl Server {
                 "no connection named \"{wanted}\" is available to AI tools; call list_connections"
             ))
         })?;
+        Ok(profile)
+    }
+
+    /// The SQL connection named by `args.connection`, opened.
+    async fn open(&self, args: &Value) -> Result<(ConnectionProfile, SqlSession), ToolError> {
+        let profile = self.profile(args)?;
+        if profile.kind == ConnectionKind::Redis {
+            return Err(ToolError(format!(
+                "\"{}\" is a Redis connection; use the redis_* tools",
+                profile.name
+            )));
+        }
         let mut sessions = self.sessions.lock().await;
         let session = match sessions.get(&profile.id) {
             Some(s) => s.clone(),
@@ -350,6 +539,11 @@ impl Server {
             outcome,
         );
         rec.connection_kind = profile.kind;
+        self.save_record(rec);
+    }
+
+    /// Saves a record, with a note that an AI tool ran it.
+    fn save_record(&self, rec: ExecutionRecord) {
         let store = self.store.lock().unwrap();
         match store.insert_record(&rec) {
             Ok(id) => {
@@ -421,6 +615,105 @@ async fn transaction(session: &SqlSession, sql: &str) -> Result<(), ToolError> {
     match session.execute(sql, 0).await.error {
         Some(e) => Err(e.into()),
         None => Ok(()),
+    }
+}
+
+/// Refuses, line by line, what AI tools may not run on Redis: anything
+/// but reads on read-only connections, and on every connection what the
+/// app would ask the user to confirm, plus commands that take over the
+/// connection or change who it is logged in as.
+fn check_redis_commands(read_only: bool, text: &str) -> Result<(), ToolError> {
+    let lines = redis::command_lines(text);
+    if lines.is_empty() {
+        return Err(ToolError("command is empty".into()));
+    }
+    for (index, (line, raw)) in lines.iter().enumerate() {
+        let args =
+            redis::split_args(raw).map_err(|e| ToolError(format!("line {}: {e}", line + 1)))?;
+        let shown = redis::masked_line(&args);
+        let name = redis::command::command_name(&args);
+        if let Some(f) = redis::check_command(index, &args) {
+            return Err(ToolError(format!(
+                "refused for AI tools: {shown}. {} {} If it is really needed, ask the user to \
+                 run it in MyDB Studio, which asks them to confirm first.",
+                f.message, f.suggestion
+            )));
+        }
+        let takes_over = [
+            "SUBSCRIBE",
+            "PSUBSCRIBE",
+            "SSUBSCRIBE",
+            "SYNC",
+            "PSYNC",
+            "AUTH",
+            "HELLO",
+            "QUIT",
+            "RESET",
+        ];
+        if takes_over.contains(&name.as_str()) {
+            return Err(ToolError(format!("{name} can't be used through AI tools")));
+        }
+        if read_only && !redis::is_read_command(&args) {
+            return Err(ToolError(format!(
+                "this connection is read-only for AI tools; only read commands (GET, HGETALL, \
+                 SCAN, TTL, INFO …) are allowed. Refused: {shown}. The user can allow changes in \
+                 MyDB Studio's connection settings (AI 工具 → 可寫入)."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_db(text: &str) -> Result<u8, ToolError> {
+    text.trim_start_matches("db")
+        .parse::<u8>()
+        .ok()
+        .filter(|n| *n < redis::DATABASES)
+        .ok_or_else(|| ToolError(format!("db must be 0 to {}", redis::DATABASES - 1)))
+}
+
+/// `args.db` (a number or "dbN"), else the session's current database.
+fn redis_db_arg(args: &Value, session: &RedisSession) -> Result<u8, ToolError> {
+    match args.get("db") {
+        None | Some(Value::Null) => Ok(session.current_db()),
+        Some(Value::Number(n)) => parse_db(&n.to_string()),
+        Some(Value::String(s)) => parse_db(s.trim()),
+        Some(_) => Err(ToolError("db must be a number".into())),
+    }
+}
+
+/// A Redis reply as plain JSON, with long strings cut and at most
+/// [`MAX_ROWS`] elements per array or map.
+fn reply_json(reply: &Reply) -> Value {
+    let cap = |n: usize| (n > MAX_ROWS).then(|| json!(format!("…（截斷，共 {n} 個）")));
+    match reply {
+        Reply::Nil => Value::Null,
+        Reply::Integer { value } => json!(value),
+        Reply::Double { value } => json!(value),
+        Reply::Bool { value } => json!(value),
+        Reply::Status { value } => json!(value),
+        Reply::Text { value, binary } => {
+            if *binary {
+                clip_cell(&json!(format!("0x{value}")))
+            } else {
+                clip_cell(&json!(value))
+            }
+        }
+        Reply::Error { message } => json!({ "error": message }),
+        Reply::Array { items } => {
+            let mut out: Vec<Value> = items.iter().take(MAX_ROWS).map(reply_json).collect();
+            out.extend(cap(items.len()));
+            Value::Array(out)
+        }
+        Reply::Map { entries } => {
+            let mut out: Vec<Value> = entries
+                .iter()
+                .take(MAX_ROWS)
+                .map(|(k, v)| json!([reply_json(k), reply_json(v)]))
+                .collect();
+            out.extend(cap(entries.len()));
+            Value::Array(out)
+        }
     }
 }
 
@@ -518,11 +811,17 @@ fn tools() -> Value {
         "type": "string",
         "description": "Database to use; defaults to the connection's default database",
     });
+    let redis_db = json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 15,
+        "description": "Redis database number; defaults to the connection's current database",
+    });
     let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
     json!([
         {
             "name": "list_connections",
-            "description": "List the MySQL/MariaDB connections saved in MyDB Studio that AI tools may use, with their access level (read_only or read_write).",
+            "description": "List the MySQL/MariaDB, PostgreSQL and Redis connections saved in MyDB Studio that AI tools may use, with their kind and access level (read_only or read_write).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only,
         },
@@ -594,6 +893,61 @@ fn tools() -> Value {
             },
             "annotations": read_only,
         },
+        {
+            "name": "redis_list_databases",
+            "description": "Redis: list the databases (db0 to db15) with their key counts and keys with an expiry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "connection": connection },
+                "required": ["connection"],
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "redis_scan_keys",
+            "description": "Redis: find keys with SCAN (never KEYS), about 500 per call, with each key's type and TTL in seconds (-1 = no expiry). Pass the returned cursor to continue; done is true when the scan is complete.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": connection,
+                    "db": redis_db,
+                    "pattern": { "type": "string", "description": "Glob pattern such as user:*; all keys when empty" },
+                    "cursor": { "type": "string", "description": "Cursor from the previous call; \"0\" to start" },
+                },
+                "required": ["connection"],
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "redis_get_key",
+            "description": "Redis: a key's type, TTL, encoding, memory and length, plus its value: the string, or a page of up to 200 hash fields, list items, set or sorted-set members, or stream entries. Pass the returned next as from for the following page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": connection,
+                    "db": redis_db,
+                    "key": { "type": "string" },
+                    "binary": { "type": "boolean", "description": "true when key is hex, as redis_scan_keys returns non-UTF-8 keys" },
+                    "from": { "type": "string", "description": "next from the previous page" },
+                },
+                "required": ["connection", "key"],
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "redis_command",
+            "description": "Redis: run commands, one per line, written as in redis-cli (quote arguments with spaces). On read_only connections only read commands are accepted. On every connection FLUSHALL, FLUSHDB, KEYS, scripts, CONFIG SET, SHUTDOWN and other commands MyDB Studio asks the user to confirm are refused, and commands are stopped after 30 seconds without a reply.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": connection,
+                    "command": { "type": "string" },
+                    "db": redis_db,
+                },
+                "required": ["connection", "command"],
+            },
+            "annotations": { "destructiveHint": true, "openWorldHint": false },
+        },
     ])
 }
 
@@ -619,7 +973,6 @@ mod tests {
         store
             .save_connection(&ConnectionProfile::new("Shop", "127.0.0.1", "reader"))
             .unwrap();
-        // The MCP server only speaks SQL: Redis stays out even when allowed.
         let mut cache = ConnectionProfile::new_redis("cache", "127.0.0.1");
         cache.mcp = McpAccess::ReadWrite;
         store.save_connection(&cache).unwrap();
@@ -711,20 +1064,94 @@ mod tests {
         )
         .await;
         let conns = &out["result"]["structuredContent"]["connections"];
-        assert_eq!(conns.as_array().unwrap().len(), 1);
-        assert_eq!(conns[0]["name"], "Shop");
-        assert_eq!(conns[0]["access"], "read_only");
+        assert_eq!(conns.as_array().unwrap().len(), 2);
+        let named = |n: &str| {
+            conns
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == n)
+                .unwrap()
+        };
+        assert_eq!(named("Shop")["access"], "read_only");
+        assert_eq!(named("Shop")["kind"], "mysql");
+        assert_eq!(named("cache")["kind"], "redis");
+        assert_eq!(named("cache")["access"], "read_write");
+        assert_eq!(named("cache")["default_database"], "db0");
         // No password or other secret is listed.
         assert!(!out.to_string().contains("password"));
 
-        for name in ["hidden", "cache"] {
+        // Hidden, or the wrong kind of connection for the tool.
+        for (tool, name) in [
+            ("run_query", "hidden"),
+            ("run_query", "cache"),
+            ("redis_command", "hidden"),
+            ("redis_command", "Shop"),
+        ] {
             let out = ask(
                 &s,
-                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_query","arguments":{"connection":name,"sql":"SELECT 1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"connection":name,"sql":"SELECT 1","command":"PING"}}}),
             )
             .await;
-            assert_eq!(out["result"]["isError"], true, "{name}");
+            assert_eq!(out["result"]["isError"], true, "{tool} {name}");
         }
+    }
+
+    #[test]
+    fn redis_command_checks() {
+        assert!(check_redis_commands(true, "GET a\n# comment\nHGETALL h").is_ok());
+        assert!(check_redis_commands(false, "SET a 1\nEXPIRE a 60").is_ok());
+        for text in [
+            "SET a 1",
+            "GET a\nDEL a",
+            "CONFIG GET requirepass",
+            "EVAL_RO x 0",
+        ] {
+            assert!(check_redis_commands(true, text).is_err(), "{text}");
+        }
+        // Refused on read-write connections too.
+        for text in [
+            "FLUSHALL",
+            "GET a\nFLUSHDB",
+            "KEYS *",
+            "EVAL \"return 1\" 0",
+            "CONFIG SET maxmemory 1",
+            "SUBSCRIBE ch",
+            "AUTH secret",
+            "SET a \"open",
+            "",
+            "# only a comment",
+        ] {
+            assert!(check_redis_commands(false, text).is_err(), "{text}");
+        }
+        // The password doesn't end up in the error.
+        let e = check_redis_commands(false, "AUTH user hunter2").unwrap_err();
+        assert!(!e.0.contains("hunter2"));
+    }
+
+    #[test]
+    fn redis_replies_as_json() {
+        let r = Reply::Array {
+            items: vec![
+                Reply::Nil,
+                Reply::Integer { value: 3 },
+                Reply::Text {
+                    value: "x".into(),
+                    binary: false,
+                },
+                Reply::Text {
+                    value: "FF".into(),
+                    binary: true,
+                },
+            ],
+        };
+        assert_eq!(reply_json(&r), json!([null, 3, "x", "0xFF"]));
+        let many = Reply::Array {
+            items: vec![Reply::Integer { value: 1 }; MAX_ROWS + 5],
+        };
+        assert_eq!(reply_json(&many).as_array().unwrap().len(), MAX_ROWS + 1);
+        assert_eq!(parse_db("db3").unwrap(), 3);
+        assert!(parse_db("16").is_err());
     }
 
     #[test]
