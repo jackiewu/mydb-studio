@@ -441,21 +441,26 @@ export function ConnectionForm({ initial, onSaved, onCancel, onDelete }: Props) 
               </span>
             )}
           </div>
+          </>
+          )}
           <label>
             AI 工具（MCP）
             <select value={p.mcp ?? "read_only"} onChange={(e) => set({ mcp: e.target.value as McpAccess })}>
-              <option value="read_only">唯讀：只能查詢（SELECT、SHOW、EXPLAIN）</option>
-              <option value="read_write">可寫入：可以新增、修改、刪除資料和改結構</option>
+              <option value="read_only">
+                {redis ? "唯讀：只能讀取（GET、HGETALL、SCAN、TTL、INFO 等）" : "唯讀：只能查詢（SELECT、SHOW、EXPLAIN）"}
+              </option>
+              <option value="read_write">
+                {redis ? "可寫入：可以新增、修改、刪除 key" : "可寫入：可以新增、修改、刪除資料和改結構"}
+              </option>
               <option value="off">關閉：AI 工具看不到這個連線</option>
             </select>
             <span className="field-note">
               {p.mcp === "read_write"
-                ? "⚠️ 接上 MCP 的 AI 工具（例如 Claude）可以直接修改這個資料庫。每次執行都會留在紀錄清單。"
-                : "接上 MCP 的 AI 工具（例如 Claude）能用這個連線做什麼。查詢結果會傳給該 AI 工具；每次執行都會留在紀錄清單。"}
+                ? `⚠️ 接上 MCP 的 AI 工具（例如 Claude）可以直接修改這個${redis ? " Redis" : "資料庫"}。每次執行都會留在紀錄清單。`
+                : `接上 MCP 的 AI 工具（例如 Claude）能用這個連線做什麼。${redis ? "讀到的值" : "查詢結果"}會傳給該 AI 工具；每次執行都會留在紀錄清單。`}
+              {redis && " FLUSHALL、FLUSHDB、KEYS、腳本、CONFIG SET 等需要確認的指令一律不讓 AI 工具執行。"}
             </span>
           </label>
-          </>
-          )}
         </div>
       )}
 
