@@ -110,7 +110,7 @@ function McpSection() {
     <>
       <div className="set-caption mcp-intro">
         MCP 讓 Claude Desktop、Claude Code 等 AI 工具透過 MyDB Studio 存好的連線查詢資料庫：列出資料庫和資料表、看表結構、執行
-        SQL、看 EXPLAIN。AI 工具會直接執行本程式，不需要開著 app。
+        SQL、看 EXPLAIN；Redis 連線可以掃描 key、讀取值、執行指令。AI 工具會直接執行本程式，不需要開著 app。
         <strong> 查詢結果會傳給該 AI 工具</strong>，所以每個連線可以設定開放到什麼程度，每次執行也都會記在「紀錄清單」。
       </div>
 

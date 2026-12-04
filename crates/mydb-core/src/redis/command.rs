@@ -397,6 +397,43 @@ pub fn check_command(index: usize, args: &[Vec<u8>]) -> Option<Finding> {
     }
 }
 
+/// Whether a command only reads, for connections that AI tools may only
+/// read from. An allow list: anything not named here (writes, scripts,
+/// `CONFIG GET`, which can show passwords, `AUTH`, `KEYS` …) is refused.
+pub fn is_read_command(args: &[Vec<u8>]) -> bool {
+    let name = command_name(args);
+    match name.as_str() {
+        // Keys and strings
+        "GET" | "MGET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "GETBIT" | "BITCOUNT" | "BITPOS"
+        | "BITFIELD_RO" | "LCS" | "EXISTS" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME"
+        | "PEXPIRETIME" | "SCAN" | "DBSIZE" | "RANDOMKEY"
+        // Hashes, lists, sets
+        | "HGET" | "HMGET" | "HGETALL" | "HKEYS" | "HVALS" | "HLEN" | "HEXISTS" | "HSTRLEN"
+        | "HSCAN" | "HRANDFIELD" | "LRANGE" | "LLEN" | "LINDEX" | "LPOS" | "SMEMBERS"
+        | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SSCAN" | "SRANDMEMBER" | "SINTER" | "SUNION"
+        | "SDIFF" | "SINTERCARD"
+        // Sorted sets (the *STORE variants are separate commands)
+        | "ZRANGE" | "ZRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGE" | "ZREVRANGEBYSCORE"
+        | "ZREVRANGEBYLEX" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK"
+        | "ZREVRANK" | "ZSCAN" | "ZRANDMEMBER" | "ZINTER" | "ZUNION" | "ZDIFF" | "ZINTERCARD"
+        // Streams, HyperLogLog, geo, sort
+        | "XRANGE" | "XREVRANGE" | "XLEN" | "XPENDING" | "PFCOUNT" | "GEOPOS" | "GEODIST"
+        | "GEOHASH" | "GEOSEARCH" | "GEORADIUS_RO" | "GEORADIUSBYMEMBER_RO" | "SORT_RO"
+        // Server
+        | "INFO" | "PING" | "ECHO" | "TIME" | "LASTSAVE" | "ROLE" | "SELECT"
+        | "OBJECT ENCODING" | "OBJECT FREQ" | "OBJECT IDLETIME" | "OBJECT REFCOUNT"
+        | "MEMORY USAGE" | "MEMORY STATS" | "MEMORY DOCTOR" | "XINFO STREAM" | "XINFO GROUPS"
+        | "XINFO CONSUMERS" | "SLOWLOG GET" | "SLOWLOG LEN" | "LATENCY LATEST"
+        | "LATENCY HISTORY" | "LATENCY DOCTOR" | "CLIENT INFO" | "CLIENT LIST"
+        | "CLIENT GETNAME" | "CLIENT ID" | "COMMAND COUNT" | "COMMAND INFO" | "COMMAND DOCS"
+        | "CLUSTER INFO" | "CLUSTER NODES" | "CLUSTER SLOTS" | "CLUSTER SHARDS"
+        | "CLUSTER KEYSLOT" | "CLUSTER MYID" => true,
+        // Only without BLOCK, which would wait.
+        "XREAD" => !args.iter().any(|a| a.eq_ignore_ascii_case(b"BLOCK")),
+        _ => false,
+    }
+}
+
 /// A reply, ready to show.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -547,6 +584,42 @@ mod tests {
 
     fn strs(line: &str) -> Vec<String> {
         args(line).iter().map(|a| text(a)).collect()
+    }
+
+    #[test]
+    fn read_commands_for_read_only_ai_access() {
+        for line in [
+            "get user:1",
+            "HGETALL h",
+            "SCAN 0 MATCH a:* COUNT 100",
+            "OBJECT ENCODING k",
+            "memory usage k",
+            "XREAD COUNT 10 STREAMS s 0",
+            "INFO keyspace",
+            "SELECT 2",
+        ] {
+            assert!(is_read_command(&args(line)), "{line}");
+        }
+        for line in [
+            "SET k v",
+            "DEL k",
+            "GETDEL k",
+            "GETEX k EX 10",
+            "KEYS *",
+            "CONFIG GET requirepass",
+            "OBJECT",
+            "EVAL \"return 1\" 0",
+            "EVAL_RO \"return 1\" 0",
+            "SORT l STORE dst",
+            "ZRANGESTORE dst src 0 -1",
+            "XREAD BLOCK 0 STREAMS s $",
+            "AUTH secret",
+            "FLUSHALL",
+            "MULTI",
+            "CLIENT KILL ID 1",
+        ] {
+            assert!(!is_read_command(&args(line)), "{line}");
+        }
     }
 
     #[test]
