@@ -91,6 +91,22 @@ export default function App() {
   // Pane sizes the user dragged to; null keeps the default layout.
   const [sidebarWidth, setSidebarWidth] = usePaneSize("mydb.sidebarWidth");
   const [editorHeight, setEditorHeight] = usePaneSize("mydb.editorHeight");
+  const [tabSideWidth, setTabSideWidth] = usePaneSize("mydb.tabSideWidth");
+  const [tabSide, setTabSideState] = useState(() => {
+    try {
+      return localStorage.getItem("mydb.tabLayout") === "side";
+    } catch {
+      return false;
+    }
+  });
+  const setTabSide = (side: boolean) => {
+    setTabSideState(side);
+    try {
+      localStorage.setItem("mydb.tabLayout", side ? "side" : "top");
+    } catch {
+      // Not kept; the layout still applies until the app closes.
+    }
+  };
   const splitRef = useRef<HTMLDivElement>(null);
   // Height of the editor/results split, to keep a dragged editor height from
   // hiding the results when the window gets shorter.
@@ -834,6 +850,109 @@ export default function App() {
           ? { text: "執行選取", hint: "執行選取的部分" }
           : { text: "執行單行", hint: "執行游標所在的那一句（淡色底的那段）" };
 
+  // Keep the active tab in view when it changes or the tab layout switches.
+  useEffect(() => {
+    document
+      .querySelector(".tab-bar .tab.active, .tab-side .tab.active")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [tab?.key, tabSide, tabs.tabs.length]);
+
+  /** One editor tab, shared by the top strip and the left-side list. */
+  const renderTab = (t: EditorTab, i: number) => (
+    <div
+      key={t.key}
+      role="tab"
+      aria-selected={t.key === tab?.key}
+      className={["tab", t.key === tab?.key ? "active" : "", t.pinned ? "pinned" : ""].join(
+        " ",
+      )}
+      onClick={() => tabs.setActive(t.key)}
+      onAuxClick={(e) => e.button === 1 && tabs.close(t.key)}
+      onContextMenu={(e) =>
+        openMenu(e, [
+          {
+            label: t.pinned ? "取消釘選" : "釘選（下次打開這個連線時還原）",
+            onClick: () => tabs.togglePin(t.key),
+          },
+          {
+            label: recordForced
+              ? "這個連線強制紀錄"
+              : t.recording
+                ? "停止記錄這個分頁"
+                : "記錄這個分頁的執行",
+            disabled: recordForced,
+            onClick: () => tabs.update(t.key, { recording: !t.recording }),
+          },
+          {
+            label: isRedis ? "複製分頁內的指令" : "複製分頁內的 SQL",
+            disabled: !t.sql.trim(),
+            onClick: () => copyText(t.sql),
+          },
+          ...(isRedis
+            ? []
+            : [
+                "sep" as const,
+                {
+                  label: t.filePath ? `儲存到 ${fileName(t.filePath)}` : "存成 .sql 檔…",
+                  hint: "⌘S",
+                  onClick: () => saveToFile(t),
+                },
+                { label: "另存新檔…", hint: "⇧⌘S", onClick: () => saveToFile(t, true) },
+                { label: "開啟 .sql 檔…", hint: "⌘O", onClick: openSqlFiles },
+                ...(t.filePath
+                  ? [{ label: "複製檔案路徑", onClick: () => copyText(t.filePath ?? "") }]
+                  : []),
+              ]),
+          "sep",
+          { label: "新分頁", hint: "⌘T", onClick: () => tabs.add() },
+            {
+              label: tabSide ? "分頁改回上方橫排" : "分頁改成左側直排",
+              onClick: () => setTabSide(!tabSide),
+            },
+          { label: "關閉", onClick: () => tabs.close(t.key) },
+          {
+            label: "關閉其他未釘選的分頁",
+            disabled: !tabs.tabs.some((o) => o.key !== t.key && !o.pinned),
+            onClick: () => tabs.closeOthers(t.key),
+          },
+        ])
+      }
+      title={(t.filePath ? `${t.filePath}\n\n` : "") + t.sql.slice(0, 300)}
+    >
+      <button
+        className="pin"
+        title={t.pinned ? "取消釘選" : "釘選：內容會保留，下次打開這個連線時還原，預設打開紀錄"}
+        onClick={(e) => {
+          e.stopPropagation();
+          tabs.togglePin(t.key);
+        }}
+      >
+        📌
+      </button>
+      <span className="tab-title">{tabTitle(t.sql, `${isRedis ? "指令" : "查詢"} ${i + 1}`, t.filePath, isRedis)}</span>
+      {t.filePath && t.savedSql != null && t.sql !== t.savedSql && (
+        <span className="tab-dirty" title="有修改還沒存檔（⌘S）">
+          •
+        </span>
+      )}
+      {t.recording && (
+        <span className="tab-rec" title={recordForced ? "這個連線強制紀錄執行" : "這個分頁會記錄執行"}>
+          ●
+        </span>
+      )}
+      <button
+        className="close"
+        title={t.pinned ? "關閉並取消保留" : "關閉"}
+        onClick={(e) => {
+          e.stopPropagation();
+          tabs.close(t.key);
+        }}
+      >
+        ×
+      </button>
+    </div>
+  );
+
   return (
     <div className="app with-status">
       {session && active && (
@@ -1083,11 +1202,39 @@ export default function App() {
         )}
         {session ? (
           <div
-            className="split"
+            className={tabSide ? "split with-tab-side" : "split"}
             hidden={view === "server" || view === "schema"}
             ref={splitRef}
-            style={shownEditorHeight ? { gridTemplateRows: `${shownEditorHeight}px minmax(0, 1fr)` } : undefined}
+            style={{
+              ...(shownEditorHeight ? { gridTemplateRows: `${shownEditorHeight}px minmax(0, 1fr)` } : {}),
+              ...(tabSide && tabSideWidth ? { gridTemplateColumns: `${tabSideWidth}px minmax(0, 1fr)` } : {}),
+            }}
           >
+            {tabSide && (
+              <div className="tab-side">
+                <Splitter
+                  dir="col"
+                  className="tab-side-splitter"
+                  onDrag={(x) => {
+                    const box = splitRef.current?.getBoundingClientRect();
+                    if (box) setTabSideWidth(Math.min(Math.max(x - box.left, 120), box.width * 0.5));
+                  }}
+                  onReset={() => setTabSideWidth(null)}
+                />
+                <div className="tab-side-head">
+                  <span>分頁 {tabs.tabs.length}</span>
+                  <button title="新分頁（⌘／Ctrl + T）" onClick={() => tabs.add()}>
+                    ＋
+                  </button>
+                  <button title="分頁改回上方橫排" onClick={() => setTabSide(false)}>
+                    ⇡
+                  </button>
+                </div>
+                <div className="tab-side-list" role="tablist" aria-orientation="vertical">
+                  {tabs.tabs.map(renderTab)}
+                </div>
+              </div>
+            )}
             <Splitter
               dir="row"
               className="editor-splitter"
@@ -1099,101 +1246,28 @@ export default function App() {
               onReset={() => setEditorHeight(null)}
             />
             <div className="editor-pane">
-              <div className="tab-bar" role="tablist">
-                {tabs.tabs.map((t, i) => (
-                  <div
-                    key={t.key}
-                    role="tab"
-                    aria-selected={t.key === tab?.key}
-                    className={["tab", t.key === tab?.key ? "active" : "", t.pinned ? "pinned" : ""].join(
-                      " ",
-                    )}
-                    onClick={() => tabs.setActive(t.key)}
-                    onAuxClick={(e) => e.button === 1 && tabs.close(t.key)}
-                    onContextMenu={(e) =>
-                      openMenu(e, [
-                        {
-                          label: t.pinned ? "取消釘選" : "釘選（下次打開這個連線時還原）",
-                          onClick: () => tabs.togglePin(t.key),
-                        },
-                        {
-                          label: recordForced
-                            ? "這個連線強制紀錄"
-                            : t.recording
-                              ? "停止記錄這個分頁"
-                              : "記錄這個分頁的執行",
-                          disabled: recordForced,
-                          onClick: () => tabs.update(t.key, { recording: !t.recording }),
-                        },
-                        {
-                          label: isRedis ? "複製分頁內的指令" : "複製分頁內的 SQL",
-                          disabled: !t.sql.trim(),
-                          onClick: () => copyText(t.sql),
-                        },
-                        ...(isRedis
-                          ? []
-                          : [
-                              "sep" as const,
-                              {
-                                label: t.filePath ? `儲存到 ${fileName(t.filePath)}` : "存成 .sql 檔…",
-                                hint: "⌘S",
-                                onClick: () => saveToFile(t),
-                              },
-                              { label: "另存新檔…", hint: "⇧⌘S", onClick: () => saveToFile(t, true) },
-                              { label: "開啟 .sql 檔…", hint: "⌘O", onClick: openSqlFiles },
-                              ...(t.filePath
-                                ? [{ label: "複製檔案路徑", onClick: () => copyText(t.filePath ?? "") }]
-                                : []),
-                            ]),
-                        "sep",
-                        { label: "新分頁", hint: "⌘T", onClick: () => tabs.add() },
-                        { label: "關閉", onClick: () => tabs.close(t.key) },
-                        {
-                          label: "關閉其他未釘選的分頁",
-                          disabled: !tabs.tabs.some((o) => o.key !== t.key && !o.pinned),
-                          onClick: () => tabs.closeOthers(t.key),
-                        },
-                      ])
-                    }
-                    title={(t.filePath ? `${t.filePath}\n\n` : "") + t.sql.slice(0, 300)}
-                  >
-                    <button
-                      className="pin"
-                      title={t.pinned ? "取消釘選" : "釘選：內容會保留，下次打開這個連線時還原，預設打開紀錄"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        tabs.togglePin(t.key);
-                      }}
-                    >
-                      📌
-                    </button>
-                    <span className="tab-title">{tabTitle(t.sql, `${isRedis ? "指令" : "查詢"} ${i + 1}`, t.filePath, isRedis)}</span>
-                    {t.filePath && t.savedSql != null && t.sql !== t.savedSql && (
-                      <span className="tab-dirty" title="有修改還沒存檔（⌘S）">
-                        •
-                      </span>
-                    )}
-                    {t.recording && (
-                      <span className="tab-rec" title={recordForced ? "這個連線強制紀錄執行" : "這個分頁會記錄執行"}>
-                        ●
-                      </span>
-                    )}
-                    <button
-                      className="close"
-                      title={t.pinned ? "關閉並取消保留" : "關閉"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        tabs.close(t.key);
-                      }}
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
+              {!tabSide && (
+              <div
+                className="tab-bar"
+                role="tablist"
+                onWheel={(e) => {
+                  // A plain mouse wheel scrolls the strip sideways.
+                  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY;
+                }}
+              >
+                {tabs.tabs.map(renderTab)}
                 <button className="tab-add" title="新分頁（⌘／Ctrl + T）" onClick={() => tabs.add()}>
                   ＋
                 </button>
+                <button
+                  className="tab-layout-toggle"
+                  title="改成左側直排分頁（分頁很多時比較好找）"
+                  onClick={() => setTabSide(true)}
+                >
+                  ⇤
+                </button>
               </div>
+              )}
               {isRedis && tab && tab.sql.includes("****") && (
                 <div className="editor-hint">密碼已遮蔽，請重新輸入後再執行。</div>
               )}
