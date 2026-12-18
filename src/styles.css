@@ -1027,3 +1027,12 @@ td.row-actions button + button { margin-left: 4px; }
   border: 3px dashed var(--accent);
   font-size: 18px; color: var(--accent);
 }
+
+/* Shown in place of a page that threw while rendering. */
+.error-boundary { padding: 40px; max-width: 760px; margin: 0 auto; }
+.error-boundary h2 { margin: 0 0 8px; }
+.error-boundary pre {
+  white-space: pre-wrap; word-break: break-word; padding: 10px 12px; border-radius: 6px;
+  border: 1px solid var(--bad, #d33); color: var(--bad, #d33); background: transparent; user-select: text;
+}
+.error-boundary .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }

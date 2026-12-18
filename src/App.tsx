@@ -32,6 +32,7 @@ import { ExportDialog, ImportDialog } from "./components/ConnectionTransfer";
 import { Home } from "./components/Home";
 import { LockScreen } from "./components/LockScreen";
 import { RecordsPage } from "./components/RecordsPage";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RedisEditor } from "./components/RedisEditor";
 import { RedisKeyTree } from "./components/RedisKeyTree";
 import { CONNECTION_STATE_RESET, RedisPanel } from "./components/RedisPanel";
@@ -785,6 +786,15 @@ export default function App() {
   const active = connections.find((c) => c.id === session?.connection_id);
   const isMaria = !!session?.info.server_version.toLowerCase().includes("mariadb");
 
+  // Keep the active tab in view when it changes or the tab layout switches.
+  // Must stay above the early return for the records view: a hook after it
+  // runs on some renders only, and React then blanks the whole window.
+  useEffect(() => {
+    document
+      .querySelector(".tab-bar .tab.active, .tab-side .tab.active")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [tab?.key, tabSide, tabs.tabs.length, view]);
+
   const dialogs = dialog && (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setDialog(null)}>
       {dialog === "settings" ? (
@@ -825,7 +835,9 @@ export default function App() {
   if (view === "records") {
     return (
       <div className="app">
-        <RecordsPage connections={connections} onBack={() => setView("main")} onOpenInEditor={openRecordInEditor} />
+        <ErrorBoundary onBack={() => setView("main")}>
+          <RecordsPage connections={connections} onBack={() => setView("main")} onOpenInEditor={openRecordInEditor} />
+        </ErrorBoundary>
         {dialogs}
         {lockScreen}
         {dropOverlay}
@@ -849,13 +861,6 @@ export default function App() {
         : runTarget?.kind === "selection"
           ? { text: "執行選取", hint: "執行選取的部分" }
           : { text: "執行單行", hint: "執行游標所在的那一句（淡色底的那段）" };
-
-  // Keep the active tab in view when it changes or the tab layout switches.
-  useEffect(() => {
-    document
-      .querySelector(".tab-bar .tab.active, .tab-side .tab.active")
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [tab?.key, tabSide, tabs.tabs.length]);
 
   /** One editor tab, shared by the top strip and the left-side list. */
   const renderTab = (t: EditorTab, i: number) => (
