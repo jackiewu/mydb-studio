@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { api, describeError, quickReportOptions, type ExecutionOutcome, type StatementResult } from "../api";
 import { openMenu } from "../contextMenu";
 import { copyText, formatBlock } from "../copy";
@@ -67,12 +67,7 @@ export interface AskAi {
   prompt?: string;
 }
 
-export function ResultsPanel({
-  outcome,
-  onRunWithoutLimit,
-  onAskAi,
-  sessionId,
-}: {
+interface ResultsPanelProps {
   outcome: ExecutionOutcome | null;
   /** Lets the grid export every row by running a query again. */
   sessionId?: string;
@@ -80,7 +75,36 @@ export function ResultsPanel({
   onRunWithoutLimit?: (sql: string) => void;
   /** Opens the AI drawer about part of this outcome. */
   onAskAi?: (ask: AskAi) => void;
-}) {
+}
+
+/**
+ * The results of the last run. The parent re-renders on every keystroke in
+ * the editor and on the status-bar clock; a large result would then be
+ * drawn again each time, so this only re-renders when the outcome itself
+ * changes. The callbacks may change identity freely: the latest ones are
+ * always called.
+ */
+export function ResultsPanel(props: ResultsPanelProps) {
+  const latest = useRef(props);
+  latest.current = props;
+  const runWithoutLimit = useCallback((sql: string) => latest.current.onRunWithoutLimit?.(sql), []);
+  const askAi = useCallback((ask: AskAi) => latest.current.onAskAi?.(ask), []);
+  return (
+    <ResultsPanelView
+      outcome={props.outcome}
+      sessionId={props.sessionId}
+      onRunWithoutLimit={props.onRunWithoutLimit ? runWithoutLimit : undefined}
+      onAskAi={props.onAskAi ? askAi : undefined}
+    />
+  );
+}
+
+const ResultsPanelView = memo(function ResultsPanelView({
+  outcome,
+  onRunWithoutLimit,
+  onAskAi,
+  sessionId,
+}: ResultsPanelProps) {
   const [tab, setTab] = useState(0);
   const [listOpen, setListOpen] = useState(true);
   const [copied, setCopied] = useState<string | null>(null);
@@ -327,4 +351,4 @@ export function ResultsPanel({
       )}
     </div>
   );
-}
+});

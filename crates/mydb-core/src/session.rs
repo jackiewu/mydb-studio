@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use mysql_async::prelude::Queryable;
@@ -19,6 +19,21 @@ pub const DEFAULT_MAX_ROWS: usize = 1000;
 
 /// How long connecting and the first query may take.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long a `COM_PING` may take before the link counts as dead. A link
+/// that died silently (sleep, network change, a dropped tunnel) would
+/// otherwise never answer, and the ping would hold the connection forever.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// After 停止, how long the running statement gets to end on its own (the
+/// `KILL QUERY` answer) before the link is dropped.
+const CANCEL_GRACE: Duration = Duration::from_secs(3);
+
+/// How long [`Session::cancel`] tries to send `KILL QUERY`.
+const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TCP keepalive on direct connections, so a dead peer is noticed.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 /// An open connection, possibly running through an SSH or GCP IAP tunnel.
 ///
@@ -172,8 +187,13 @@ impl Session {
     /// Returns a live connection, reconnecting if the old one is gone.
     /// The bool is true when a reconnect happened.
     async fn live<'a>(&self, link: &'a mut Option<Link>) -> Result<(&'a mut Conn, bool)> {
+        // Nothing of the caller's has been sent yet, so reconnecting here
+        // never runs a statement twice.
         let alive = match link.as_mut() {
-            Some(l) => l.conn.ping().await.is_ok(),
+            Some(l) => matches!(
+                tokio::time::timeout(PING_TIMEOUT, l.conn.ping()).await,
+                Ok(Ok(()))
+            ),
             None => false,
         };
         if !alive {
@@ -203,8 +223,18 @@ impl Session {
             });
         };
         let timer = Instant::now();
-        l.conn.ping().await?;
-        Ok(Some(timer.elapsed().as_secs_f64() * 1000.0))
+        match tokio::time::timeout(PING_TIMEOUT, l.conn.ping()).await {
+            Ok(Ok(())) => Ok(Some(timer.elapsed().as_secs_f64() * 1000.0)),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => {
+                // No answer: let it go, so the next run reconnects instead
+                // of waiting on it.
+                *guard = None;
+                Err(CoreError::Connection {
+                    message: format!("伺服器 {}s 內沒有回應，連線已關閉", PING_TIMEOUT.as_secs()),
+                })
+            }
+        }
     }
 
     /// `@@wait_timeout`: seconds the server keeps this connection while it
@@ -244,24 +274,41 @@ impl Session {
             Err(e) => Some(e),
             Ok((conn, r)) => {
                 reconnected = r;
-                let res = run(
-                    conn,
-                    sql,
-                    max_rows,
-                    auto_limit,
-                    &self.cancelled,
-                    &mut results,
-                    &mut failed_statement,
-                )
-                .await;
-                if results.iter().any(|r| is_use(&r.sql))
-                    && let Ok(db) = conn
-                        .query_first::<Option<String>, _>("SELECT DATABASE()")
-                        .await
-                {
-                    *self.current_db.lock().unwrap() = db.flatten();
+                let res = self
+                    .abortable(async {
+                        let res = run(
+                            conn,
+                            sql,
+                            max_rows,
+                            auto_limit,
+                            &self.cancelled,
+                            &mut results,
+                            &mut failed_statement,
+                        )
+                        .await;
+                        if results.iter().any(|r| is_use(&r.sql))
+                            && let Ok(db) = conn
+                                .query_first::<Option<String>, _>("SELECT DATABASE()")
+                                .await
+                        {
+                            *self.current_db.lock().unwrap() = db.flatten();
+                        }
+                        res
+                    })
+                    .await;
+                match res {
+                    Some(res) => res.err(),
+                    None => {
+                        // Stopped while the server did not answer: the link is
+                        // in an unknown state, so drop it. The next run opens
+                        // a new one and never resends this statement.
+                        *guard = None;
+                        Some(CoreError::Connection {
+                            message: "已停止：伺服器沒有回應，連線已關閉，下次執行會重新連線。"
+                                .into(),
+                        })
+                    }
                 }
-                res.err()
             }
         };
         // Anything but a server-reported error may have broken the link;
@@ -274,6 +321,23 @@ impl Session {
             failed_statement,
             reconnected,
             cancelled: self.cancelled.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Runs `work`, giving up when [`Session::cancel`] is called and the
+    /// work has not ended [`CANCEL_GRACE`] later (the server or the network
+    /// is not answering). `None` means it gave up; the caller must then
+    /// drop the link.
+    async fn abortable<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        let give_up = async {
+            while !self.cancelled.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            tokio::time::sleep(CANCEL_GRACE).await;
+        };
+        tokio::select! {
+            out = work => Some(out),
+            () = give_up => None,
         }
     }
 
@@ -292,12 +356,21 @@ impl Session {
         if !self.busy.load(Ordering::SeqCst) {
             return Ok(false);
         }
+        // The run itself gives up [`CANCEL_GRACE`] after this, whether or
+        // not the KILL below gets through.
         self.cancelled.store(true, Ordering::SeqCst);
-        let (mut link, _) = open_link(&self.profile, None).await?;
         let id = self.thread_id.load(Ordering::SeqCst);
-        let killed = link.conn.query_drop(format!("KILL QUERY {id}")).await;
-        let _ = link.conn.disconnect().await;
-        match killed {
+        let kill = async {
+            let (mut link, _) = open_link(&self.profile, None).await?;
+            let killed = link.conn.query_drop(format!("KILL QUERY {id}")).await;
+            let _ = link.conn.disconnect().await;
+            Ok::<_, CoreError>(killed)
+        };
+        // When the network is gone, the KILL cannot get through either.
+        let Ok(killed) = tokio::time::timeout(KILL_TIMEOUT, kill).await else {
+            return Ok(true);
+        };
+        match killed? {
             // 1094: the statement had just finished.
             Err(mysql_async::Error::Server(e)) if e.code == 1094 => Ok(true),
             Err(e) => Err(e.into()),
@@ -316,7 +389,16 @@ impl Session {
     ) -> Result<u64> {
         let mut guard = self.link.lock().await;
         let _busy = self.start_run();
-        let streamed = self.stream_on(&mut guard, sql, on_columns, on_row).await;
+        let streamed = match self
+            .abortable(self.stream_on(&mut guard, sql, on_columns, on_row))
+            .await
+        {
+            Some(r) => r,
+            None => {
+                *guard = None;
+                Err(CoreError::Cancelled)
+            }
+        };
         match streamed {
             Err(_) if self.cancelled.load(Ordering::SeqCst) => Err(CoreError::Cancelled),
             other => other,
@@ -861,7 +943,8 @@ async fn open_link(
                 .or_else(|| profile.database.clone())
                 .filter(|d| !d.is_empty()),
         )
-        .prefer_socket(false);
+        .prefer_socket(false)
+        .tcp_keepalive(Some(TCP_KEEPALIVE));
     let tls = profile.ssl.mode != SslMode::Disabled;
     if tls {
         opts = opts.ssl_opts(ssl_opts(profile)?);

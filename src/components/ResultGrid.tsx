@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { api, describeError, type StatementResult } from "../api";
 import { COPY_FORMATS, copyText, fileExtension, formatBlock, type Block, type CopyFormat } from "../copy";
@@ -258,6 +258,25 @@ export function ResultGrid({
     }
   };
 
+  // What a row does on click, drag and right-click. Rows read it through a
+  // ref so they stay the same objects and only redraw when their own
+  // selection changes.
+  const actions = useRef<RowActions>(null!);
+  actions.current = {
+    rowNumber: (r, extend) => select({ r, c: 0 }, { r, c: lastCol }, extend),
+    down: (p, e) => {
+      if (e.button !== 0) return;
+      dragging.current = true;
+      select(p, p, e.shiftKey);
+    },
+    enter: (p) => dragging.current && setFocus(p),
+    menu: (p, e) => {
+      e.preventDefault();
+      if (!inRange(p.r, p.c)) select(p, p, false);
+      setMenu({ x: e.clientX, y: e.clientY, cell: p });
+    },
+  };
+
   const cellValue = (p: Pos) => {
     const v = rows[p.r]?.[p.c];
     return v === null || v === undefined ? "NULL" : String(v);
@@ -378,39 +397,24 @@ export function ResultGrid({
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, r) => (
-              <tr key={r}>
-                <td
-                  className={inRange(r, 0) && range!.c1 === 0 && range!.c2 === lastCol ? "rownum sel" : "rownum"}
-                  onClick={(e) => select({ r, c: 0 }, { r, c: lastCol }, e.shiftKey)}
-                >
-                  {(needle ? shown[r] : r) + 1}
-                </td>
-                {row.map((cell, c) => (
-                  <td
-                    key={c}
-                    className={[
-                      cell === null ? "null" : "",
-                      inRange(r, c) ? "sel" : "",
-                      cellLevel?.(needle ? shown[r] : r, c) ?? "",
-                    ].join(" ")}
-                    onMouseDown={(e) => {
-                      if (e.button !== 0) return;
-                      dragging.current = true;
-                      select({ r, c }, { r, c }, e.shiftKey);
-                    }}
-                    onMouseEnter={() => dragging.current && setFocus({ r, c })}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      if (!inRange(r, c)) select({ r, c }, { r, c }, false);
-                      setMenu({ x: e.clientX, y: e.clientY, cell: { r, c } });
-                    }}
-                  >
-                    {highlight(cell === null ? "NULL" : String(cell), needle)}
-                  </td>
-                ))}
-              </tr>
-            ))}
+            {rows.map((row, r) => {
+              const picked = range && r >= range.r1 && r <= range.r2;
+              return (
+                <GridRow
+                  key={r}
+                  row={row}
+                  r={r}
+                  rowNo={(needle ? shown[r] : r) + 1}
+                  sourceRow={needle ? shown[r] : r}
+                  c1={picked ? range.c1 : -1}
+                  c2={picked ? range.c2 : -1}
+                  lastCol={lastCol}
+                  needle={needle}
+                  cellLevel={cellLevel}
+                  actions={actions}
+                />
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -455,6 +459,64 @@ export function ResultGrid({
     </>
   );
 }
+
+interface RowActions {
+  rowNumber: (r: number, extend: boolean) => void;
+  down: (p: Pos, e: React.MouseEvent) => void;
+  enter: (p: Pos) => void;
+  menu: (p: Pos, e: React.MouseEvent) => void;
+}
+
+/**
+ * One result row. Memoized: selecting or dragging redraws only the rows
+ * whose selected columns (`c1`..`c2`, -1 when none) change, not all of a
+ * thousand-row result.
+ */
+const GridRow = memo(function GridRow({
+  row,
+  r,
+  rowNo,
+  sourceRow,
+  c1,
+  c2,
+  lastCol,
+  needle,
+  cellLevel,
+  actions,
+}: {
+  row: StatementResult["rows"][number];
+  r: number;
+  rowNo: number;
+  sourceRow: number;
+  c1: number;
+  c2: number;
+  lastCol: number;
+  needle: string;
+  cellLevel?: (row: number, col: number) => "bad" | "warn" | undefined;
+  actions: React.RefObject<RowActions>;
+}) {
+  return (
+    <tr>
+      <td
+        className={c1 === 0 && c2 === lastCol ? "rownum sel" : "rownum"}
+        onClick={(e) => actions.current.rowNumber(r, e.shiftKey)}
+      >
+        {rowNo}
+      </td>
+      {row.map((cell, c) => (
+        <td
+          key={c}
+          className={[cell === null ? "null" : "", c >= c1 && c <= c2 ? "sel" : "", cellLevel?.(sourceRow, c) ?? ""].join(" ")}
+          onMouseDown={(e) => actions.current.down({ r, c }, e)}
+          onMouseEnter={() => actions.current.enter({ r, c })}
+          onContextMenu={(e) => actions.current.menu({ r, c }, e)}
+        >
+          {highlight(cell === null ? "NULL" : String(cell), needle)}
+        </td>
+      ))}
+    </tr>
+  );
+});
 
 /** Marks each case-insensitive occurrence of `needle` in `text`. */
 function highlight(text: string, needle: string) {

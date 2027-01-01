@@ -645,3 +645,95 @@ async fn ping_and_wait_timeout_for_the_status_bar() {
     assert!(out.error.is_none(), "{:?}", out.error);
     assert_eq!(ping.unwrap(), None);
 }
+
+/// A TCP relay that can stop passing bytes while keeping both sockets open,
+/// like a link that died silently (sleep, network change, a dropped tunnel).
+async fn freezable_relay(
+    host: String,
+    port: u16,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let frozen = std::sync::Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let f = frozen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            let server = tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .unwrap();
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            let pump = |f: std::sync::Arc<AtomicBool>,
+                        mut r: tokio::net::tcp::OwnedReadHalf,
+                        mut w: tokio::net::tcp::OwnedWriteHalf| async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    while f.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    let n = match r.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    while f.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::spawn(pump(f.clone(), cr, sw));
+            tokio::spawn(pump(f.clone(), sr, cw));
+        }
+    });
+    (local, frozen)
+}
+
+#[tokio::test]
+async fn silently_dead_link_does_not_hang() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let mut profile = profile_or_skip!();
+    let (port, frozen) = freezable_relay(profile.host.clone(), profile.port).await;
+    profile.host = "127.0.0.1".into();
+    profile.port = port;
+    let session = std::sync::Arc::new(Session::connect(&profile).await.unwrap());
+
+    // The status-bar ping gives up instead of holding the link forever.
+    frozen.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    assert!(session.ping().await.is_err());
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+
+    // Once the network is back, the next run opens a new link.
+    frozen.store(false, Ordering::SeqCst);
+    let out = session.execute("SELECT 1", 10).await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(out.reconnected);
+
+    // A statement stuck on a dead link can be stopped.
+    let s = session.clone();
+    let run = tokio::spawn(async move { s.execute("SELECT SLEEP(2)", 10).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    frozen.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let _ = session.cancel().await;
+    let out = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("run still stuck after 停止")
+        .unwrap();
+    assert!(out.cancelled);
+    assert!(out.error.is_some());
+    assert!(t.elapsed() < Duration::from_secs(25), "{:?}", t.elapsed());
+
+    frozen.store(false, Ordering::SeqCst);
+    let out = session.execute("SELECT 2", 10).await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(out.reconnected);
+}

@@ -101,6 +101,11 @@ impl SshTunnel {
         };
         let config = Arc::new(client::Config {
             nodelay: true,
+            // Notice a tunnel that died silently (sleep, network change):
+            // after three unanswered keepalives the session closes, and the
+            // connections through it fail instead of waiting forever.
+            keepalive_interval: Some(std::time::Duration::from_secs(30)),
+            keepalive_max: 3,
             ..Default::default()
         });
 

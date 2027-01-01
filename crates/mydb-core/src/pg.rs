@@ -142,7 +142,17 @@ impl PgSession {
     /// is true when a reconnect happened.
     async fn live<'a>(&self, link: &'a mut Option<Link>) -> Result<(&'a mut Link, bool)> {
         let alive = match link.as_ref() {
-            Some(l) => !l.client.is_closed() && l.client.simple_query("").await.is_ok(),
+            Some(l) => {
+                !l.client.is_closed()
+                    && matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            l.client.simple_query("")
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    )
+            }
             None => false,
         };
         if !alive {
@@ -176,8 +186,18 @@ impl PgSession {
             });
         };
         let timer = Instant::now();
-        l.client.simple_query("").await?;
-        Ok(Some(timer.elapsed().as_secs_f64() * 1000.0))
+        // A link that died silently would never answer.
+        match tokio::time::timeout(std::time::Duration::from_secs(5), l.client.simple_query(""))
+            .await
+        {
+            Ok(r) => {
+                r?;
+                Ok(Some(timer.elapsed().as_secs_f64() * 1000.0))
+            }
+            Err(_) => Err(CoreError::Connection {
+                message: "伺服器 5s 內沒有回應".into(),
+            }),
+        }
     }
 
     /// `idle_session_timeout` in seconds, when the server sets one.

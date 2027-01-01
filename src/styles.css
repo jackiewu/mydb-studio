@@ -204,7 +204,9 @@ input, select, textarea {
 .results { min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--panel); }
 .sql-results { overflow: auto; }
 .sql-results > * { flex-shrink: 0; }
-.sql-results > .grid-wrap { flex: 1 1 0; min-height: 120px; }
+/* Sized by the panel, so a large table never makes the rest of the window
+   lay out again (typing in the editor, the status bar clock). */
+.sql-results > .grid-wrap { flex: 1 1 0; min-height: 120px; contain: strict; }
 .results.empty { color: var(--muted); padding: 16px; }
 .results-bar {
   display: flex;
